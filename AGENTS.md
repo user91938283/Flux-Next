@@ -14,6 +14,9 @@ Instructions for AI coding assistants working on Flux-Next. This file follows th
 - Do not add cryptography to make the checksum layer look stronger; the client receives the seed.
 - Do not add server-to-client `InvokeClient`. Use events for server-to-client messages and client-to-server functions only for request/response calls that need a return value.
 - Keep event and function handlers separate. Do not merge `network:on` and `network:onCall`.
+- Register each action once per channel. Duplicate registration is an error; use `options.replace = true` only deliberately. A connection disconnects only the registration that created it.
+- Handler calls are contained with `xpcall`. Report handler errors through `Flux.onViolation`; do not use stats or error containment as an authorization boundary.
+- Treat `Flux.stats` as server-only observability. It does not authorize anything and can be influenced by traffic.
 - Rate-limit expensive actions. Drop and report rate-limit and unknown-action violations. Kick only for protocol violations such as a bad checksum, malformed fields, or an oversized payload.
 - Log with `UserId`, the action, and the reason. Never log seeds, salts, checksums, payloads, or unrelated player data.
 - Sanitize client-controlled strings before logging and throttle repeated violation logs.

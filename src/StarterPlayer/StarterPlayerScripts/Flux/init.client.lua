@@ -1,5 +1,7 @@
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
+local MAX_NAME = 128
+
 local HASH_A = 2166136261
 local HASH_B = 4278190080
 local PRIME = 16777619
@@ -56,9 +58,9 @@ task.spawn(function()
 	rotate.OnClientEvent:Connect(apply)
 
 	event.OnClientEvent:Connect(function(name, ...)
-		local handler = eventHandlers[name]
-		if handler then
-			handler(...)
+		local entry = eventHandlers[name]
+		if entry then
+			entry.handler(...)
 		end
 	end)
 
@@ -87,11 +89,32 @@ end
 
 local network = {}
 
-function network.on(_, name, handler)
-	if type(name) ~= "string" or name == "" or type(handler) ~= "function" then
-		error("Flux: invalid event handler")
+function network.on(_, name, handler, options)
+	if type(name) ~= "string" or name == "" or #name > MAX_NAME then
+		error("Flux: invalid event handler name")
 	end
-	eventHandlers[name] = handler
+	if type(handler) ~= "function" then
+		error("Flux: event handler must be a function")
+	end
+	if options ~= nil and type(options) ~= "table" then
+		error("Flux: options must be a table")
+	end
+	if options and options.replace ~= nil and type(options.replace) ~= "boolean" then
+		error("Flux: replace must be a boolean")
+	end
+	local previous = eventHandlers[name]
+	if previous and not (options and options.replace == true) then
+		error("Flux: duplicate event '" .. name .. "' (use options.replace = true to replace)")
+	end
+	local entry = { handler = handler }
+	eventHandlers[name] = entry
+	return {
+		Disconnect = function()
+			if eventHandlers[name] == entry then
+				eventHandlers[name] = nil
+			end
+		end,
+	}
 end
 
 function network.fire(_, name, ...)

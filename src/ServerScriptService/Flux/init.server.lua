@@ -79,6 +79,46 @@ local sessions = {}
 local eventHandlers = {}
 local functionHandlers = {}
 
+local STAT_KINDS = { "event", "function" }
+local statsData = { event = {}, ["function"] = {} }
+
+local function statsRow(kind, name)
+	local row = statsData[kind][name]
+	if not row then
+		row = { calls = 0, errors = 0, rejected = 0, rateLimited = 0 }
+		statsData[kind][name] = row
+	end
+	return row
+end
+
+local function snapshotStats()
+	local snapshot = { event = {}, ["function"] = {} }
+	for _, kind in ipairs(STAT_KINDS) do
+		for name, row in pairs(statsData[kind]) do
+			snapshot[kind][name] = {
+				calls = row.calls,
+				errors = row.errors,
+				rejected = row.rejected,
+				rateLimited = row.rateLimited,
+			}
+		end
+	end
+	return snapshot
+end
+
+local function resetStats()
+	for _, kind in ipairs(STAT_KINDS) do
+		for _, row in pairs(statsData[kind]) do
+			row.calls = 0
+			row.errors = 0
+			row.rejected = 0
+			row.rateLimited = 0
+		end
+	end
+end
+
+local stats = setmetatable({ reset = resetStats }, { __call = snapshotStats })
+
 local LOG_ESCAPES = {}
 for byte = 0, 31 do
 	LOG_ESCAPES[string.char(byte)] = string.format("\\x%02x", byte)
@@ -289,13 +329,22 @@ local function checkPayloadArgs(...)
 	return true
 end
 
+local function handlerError(err)
+	return debug.traceback(tostring(err), 2)
+end
+
 local function handleCall(kind, player, counter, digest, name, ...)
 	local session = sessions[player]
 	if not session then
 		drop(player, kind, "no session")
 		return
 	end
+	local channel = kind == "event" and eventHandlers or functionHandlers
 	if not allowCall(session) then
+		local entry = type(name) == "string" and channel[name] or nil
+		if entry then
+			entry.stats.rateLimited += 1
+		end
 		local now = os.clock()
 		if now - session.limitLog >= 1 then
 			session.limitLog = now
@@ -307,7 +356,6 @@ local function handleCall(kind, player, counter, digest, name, ...)
 		reject(player, kind, "malformed action name")
 		return
 	end
-	local channel = kind == "event" and eventHandlers or functionHandlers
 	local entry = channel[name]
 	if not entry then
 		drop(player, name, "unknown " .. kind)
@@ -315,19 +363,36 @@ local function handleCall(kind, player, counter, digest, name, ...)
 	end
 	local ok, reason = validateChecksum(session, kind, counter, digest, name)
 	if not ok then
+		entry.stats.rejected += 1
 		reject(player, "checksum", reason)
 		return
 	end
 	local payloadOk, payloadReason = checkPayloadArgs(...)
 	if not payloadOk then
+		entry.stats.rejected += 1
 		reject(player, "payload", payloadReason)
 		return
 	end
 	if not allowAction(session, name, entry.rate) then
+		entry.stats.rateLimited += 1
 		drop(player, name, "rate limit exceeded")
 		return
 	end
-	return entry.handler(player, ...)
+	entry.stats.calls += 1
+	if kind == "function" then
+		local results = table.pack(xpcall(entry.handler, handlerError, player, ...))
+		if results[1] then
+			return table.unpack(results, 2, results.n)
+		end
+		entry.stats.errors += 1
+		reportViolation(player, name, "handler error (" .. kind .. "): " .. tostring(results[2]))
+		return nil
+	end
+	local callOk, trace = xpcall(entry.handler, handlerError, player, ...)
+	if not callOk then
+		entry.stats.errors += 1
+		reportViolation(player, name, "handler error (" .. kind .. "): " .. tostring(trace))
+	end
 end
 
 handshake.OnServerInvoke = function(player)
@@ -374,6 +439,12 @@ local function makeEntry(name, handler, options)
 	if type(handler) ~= "function" then
 		error("Flux: handler must be a function")
 	end
+	if options ~= nil and type(options) ~= "table" then
+		error("Flux: options must be a table")
+	end
+	if options and options.replace ~= nil and type(options.replace) ~= "boolean" then
+		error("Flux: replace must be a boolean")
+	end
 	local rate = options and options.rate
 	if rate ~= nil then
 		if type(rate) ~= "table"
@@ -390,12 +461,29 @@ local function makeEntry(name, handler, options)
 	return { handler = handler, rate = rate }
 end
 
+local function register(channel, kind, name, handler, options)
+	local entry = makeEntry(name, handler, options)
+	local previous = channel[name]
+	if previous and not (options and options.replace == true) then
+		error("Flux: duplicate " .. kind .. " '" .. name .. "' (use options.replace = true to replace)")
+	end
+	entry.stats = statsRow(kind, name)
+	channel[name] = entry
+	return {
+		Disconnect = function()
+			if channel[name] == entry then
+				channel[name] = nil
+			end
+		end,
+	}
+end
+
 function network.on(_, name, handler, options)
-	eventHandlers[name] = makeEntry(name, handler, options)
+	return register(eventHandlers, "event", name, handler, options)
 end
 
 function network.onCall(_, name, handler, options)
-	functionHandlers[name] = makeEntry(name, handler, options)
+	return register(functionHandlers, "function", name, handler, options)
 end
 
 function network.fireClient(_, player, name, ...)
@@ -619,6 +707,7 @@ local Flux = {
 			error("Flux: onViolation expects a function or nil")
 		end
 	end,
+	stats = stats,
 }
 
 local requireModule = import("require")

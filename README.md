@@ -44,7 +44,7 @@ rojo build -o FluxNext.rbxl
 
 or run `rojo serve default.project.json` and connect from Studio.
 
-Tagged releases include a prebuilt `FluxNext.rbxl` and `FluxNext.rbxl.sha256` on the repository's Releases page. Pushing a tag such as `v0.3.1` runs the release workflow.
+Tagged releases include a prebuilt `FluxNext.rbxl` and `FluxNext.rbxl.sha256` on the repository's Releases page. Pushing a tag such as `v0.4.0` runs the release workflow.
 
 In the source tree, `init.server.lua` and `init.client.lua` are Rojo's way to create a script with children:
 
@@ -93,18 +93,28 @@ network:fire("joined")
 
 ## Loading modules
 
-`Packages/require` scans the entry script's children and `ReplicatedStorage.Shared` recursively. Inside `CoreHandler`:
+`Packages/require` scans the entry script's children and `ReplicatedStorage.Shared` recursively. Every ModuleScript is indexed by its flat name and by its dot-separated path relative to the entry script. Modules under `ReplicatedStorage.Shared` use the `Shared.` prefix.
+
+Inside `CoreHandler`:
 
 ```lua
 local require = shared.import("require")
 
-local PlayerHandler = require("PlayerHandler")
-local PlayerClass = require("Player")
+local PlayerHandler = require("PlayerHandler")           -- flat name, when unique
+local BanHandler = require("Handlers.Admin.BanHandler")  -- exact path
+local Enums = require("Shared.Data.Enums")               -- ReplicatedStorage.Shared
 ```
 
-A module can be in any subfolder under `Flux/server`, `Flux/client`, or `Shared`. Duplicate module names are an error. Every ModuleScript must return exactly one value, as usual in Roblox.
+Resolution order:
 
-`Flux.require(name)` is the same loader exposed on the `Flux` table.
+1. exact path, for example `Handlers.Admin.BanHandler` or `Shared.Data.Enums`;
+2. flat name, for example `BanHandler`, if exactly one module has that name;
+3. an ambiguous flat name is an error that lists every candidate path;
+4. duplicate full paths are an error.
+
+`Shared.` is reserved for `ReplicatedStorage.Shared`. Do not create a top-level `Shared` folder inside `Flux/server` or `Flux/client`; its module paths would collide with that namespace. Avoid dots in ModuleScript names, because dots are path separators.
+
+Every ModuleScript must return exactly one value, as usual in Roblox. `Flux.require(name)` is the same loader exposed on the `Flux` table.
 
 On the client, `shared.import` and `shared.Flux` are removed after `CoreHandler` finishes. Capture them locally during module load:
 
@@ -128,42 +138,78 @@ end
 ### Flux
 
 - `Flux.import(...)` — import built-in packages by name. `Flux.import("network")` returns the network link. Multiple names return multiple values.
-- `Flux.require(name)` — require a module from the entry script or `Shared` using the recursive loader.
+- `Flux.require(name)` — require a module from the entry script or `Shared` by exact path or unique flat name.
 - `Flux.validate(schema, handler, label?)` — server only. Wrap a handler with strict argument validation. The schema must describe every positional argument; extra arguments are rejected. Invalid input kicks the player and reports a violation.
 - `Flux.validateLenient(schema, handler, label?)` — server only. Same validation, but drops invalid calls instead of kicking.
 - `Flux.check(rule, value)` — server only. Validate one value. Returns `true` or `false, reason`.
 - `Flux.secure(options, handler)` — server only. Validate arguments, run an authorization guard, then call the handler. See below.
 - `Flux.guard(guard, handler, label?)` — server only. Shorthand for `Flux.secure({ guard = guard, name = label }, handler)`.
 - `Flux.onViolation(callback)` — server only. Replace the violation logger. Pass `nil` to restore the default.
+- `Flux.stats` — server only. A callable table: `Flux.stats()` returns a counter snapshot and `Flux.stats.reset()` zeroes it. See [Stats](#stats).
 
 ### network
 
 Client:
 
-- `network:on(name, handler)` — handle an event sent by the server. The handler receives the event arguments.
+- `network:on(name, handler, options?)` — handle an event sent by the server. The handler receives the event arguments. Returns a connection.
 - `network:fire(name, ...)` — send an event to the server.
 - `network:invoke(name, ...)` — call a server function and return its result.
 - `network:invokeClient` does not exist. Server-to-client requests must be event-based if a game ever needs them.
 
 Server:
 
-- `network:on(name, handler, options?)` — handle an event sent by the client. The handler receives `(player, ...)`.
-- `network:onCall(name, handler, options?)` — handle a function called by the client. The handler receives `(player, ...)` and its return value goes back to the caller.
+- `network:on(name, handler, options?)` — handle an event sent by the client. The handler receives `(player, ...)`. Returns a connection.
+- `network:onCall(name, handler, options?)` — handle a function called by the client. The handler receives `(player, ...)` and its return value goes back to the caller. Returns a connection.
 - `network:fireClient(player, name, ...)`
 - `network:fireAllClients(name, ...)`
 - `network:fireAllClientsExcept(exception, name, ...)`
 
 Events and functions are separate channels. A client event cannot call a server function and a client function call cannot trigger a server event.
 
+Registering the same action twice on the same channel is an error. This catches two modules that claim the same name. Pass `{ replace = true }` to replace an existing handler deliberately:
+
+```lua
+local connection = network:on("shoot", function(player)
+	-- ...
+end)
+
+-- Later, when the handler is no longer needed:
+connection.Disconnect()
+```
+
+A connection removes only the registration that created it. Disconnecting an old connection after a replacement does not remove the newer handler.
+
 `options.rate` sets a per-action token bucket:
 
 ```lua
-network:on("shoot", function(player)
+network:on("attack", function(player)
 	-- ...
 end, { rate = { capacity = 10, window = 1 } })
 ```
 
 The default is 60 calls per second per action. The global backstop is 120 calls per second per player. Rate-limit violations and unknown action names are dropped and reported, not kicked. Invalid checksums, malformed protocol fields, and oversized payloads kick.
+
+### Stats
+
+`Flux.stats()` returns a server-side snapshot grouped by channel:
+
+```lua
+{
+	event = {
+		shoot = { calls = 0, errors = 0, rejected = 0, rateLimited = 0 },
+	},
+	["function"] = {
+		buy = { calls = 0, errors = 0, rejected = 0, rateLimited = 0 },
+	},
+}
+```
+
+- `calls` counts requests that reached the registered handler, including calls that later errored.
+- `errors` counts handler errors caught by `xpcall`. Handler errors are reported through `Flux.onViolation`, do not kick, and return `nil` for function handlers.
+- `rejected` counts network-level rejections before the handler, such as a bad checksum or an oversized payload.
+- `rateLimited` counts global and per-action rate-limit drops.
+
+Unknown action names are not added to stats. A validation or guard denial inside `Flux.validate` or `Flux.secure` still counts as a `calls` entry because the registered wrapper was invoked, but it does not increment `rejected`. Those denials are reported through `Flux.onViolation`. Stats are server-only, persist until `Flux.stats.reset()`, and are observability data, not a security control.
 
 ### Validation schema
 
@@ -277,7 +323,7 @@ The packages keep the original Flux API, but their implementations are independe
 
 | Package | Runs on | Notes |
 | --- | --- | --- |
-| `require` | server and client | Recursive module loader for the entry script and `Shared`. |
+| `require` | server and client | Recursive module loader for the entry script and `Shared`; resolves exact paths or unique flat names. |
 | `tween` | server and client | `tween(object, properties, duration, style, direction, count, reverses, delay)`. |
 | `element` | client | `element(selector)` searches `PlayerGui`; `element(root, selector)` searches a specific root. Selectors use `#name` (instance name is `#name`), `$name` (exact name), `%ClassName` (class), and can be chained. |
 | `tagged` | server and client | `tagged(tag, ...)` returns instances with the given CollectionService tags. |
@@ -293,7 +339,7 @@ python tests/build.py
 luau tests/.build/run.lua
 ```
 
-The build script embeds the real server, client, and package sources into one test bundle. The suite covers event/function separation, checksum binding, replay and counter windows, NaN and payload limits, rate limits, guards, `Instance` rules, handshake failure, rotation, the module loader, every package, and server/client package boundaries.
+The build script embeds the real server, client, and package sources into one test bundle. The suite covers event/function separation, checksum binding, replay and counter windows, NaN and payload limits, rate limits, guards, `Instance` rules, handshake failure, rotation, path-based module lookup, duplicate registration, handler error containment, stats, every package, and server/client package boundaries.
 
 CI runs the tests, compiles every `.lua` file, and builds the place file. The release workflow repeats the checks before publishing.
 

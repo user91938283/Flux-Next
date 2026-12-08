@@ -80,6 +80,12 @@ local function violationReason()
 	return violation and violation.reason or ""
 end
 
+local function newModule(name, value)
+	local module = Mock.newInstance("ModuleScript", name)
+	module._value = value
+	return module
+end
+
 local function payloadRejected(label, createValue, pattern)
 	local env = Mock.setup()
 	local calls = 0
@@ -402,6 +408,7 @@ test("global call limit drops without kicking", function()
 	assertEqual(calls, 120)
 	assertNil(kicked(env))
 	assertMatch(violationReason(), "global calls per second exceeded")
+	assertEqual(env.flux.stats().event.flood.rateLimited, 1)
 
 	Mock.advance(1)
 	env.client:fire("flood", 122)
@@ -637,8 +644,12 @@ test("registration rejects invalid handlers", function()
 	assertEqual(pcall(env.server.on, env.server, "x", nil), false)
 	assertEqual(pcall(env.server.on, env.server, "x", callback, { rate = { capacity = 0, window = 1 } }), false)
 	assertEqual(pcall(env.server.on, env.server, "x", callback, { rate = { capacity = math.huge, window = 1 } }), false)
+	assertEqual(pcall(env.server.on, env.server, "x", callback, "options"), false)
+	assertEqual(pcall(env.server.on, env.server, "x", callback, { replace = "yes" }), false)
 	assertEqual(pcall(env.server.onCall, env.server, "x", callback), true)
 	assertEqual(pcall(env.client.on, env.client, "x", nil), false)
+	assertEqual(pcall(env.client.on, env.client, "x", callback, "options"), false)
+	assertEqual(pcall(env.client.on, env.client, "x", callback, { replace = "yes" }), false)
 	assertEqual(pcall(env.flux.validate, {}, nil), false)
 	assertEqual(pcall(env.flux.validate, "schema", callback), false)
 	assertEqual(pcall(env.flux.onViolation, "callback"), false)
@@ -787,14 +798,212 @@ test("client clears shared handles", function()
 	assertEqual(env.client:invoke("missing"), nil)
 end)
 
+test("duplicate registrations are rejected", function()
+	local env = Mock.setup()
+	local eventCalls = 0
+	env.server:on("dupEvent", function()
+		eventCalls += 1
+	end)
+
+	local ok, err = pcall(env.server.on, env.server, "dupEvent", function() end)
+	assertTrue(not ok)
+	assertMatch(tostring(err), "duplicate event 'dupEvent'")
+
+	env.server:onCall("dupFunction", function() end)
+	ok, err = pcall(env.server.onCall, env.server, "dupFunction", function() end)
+	assertTrue(not ok)
+	assertMatch(tostring(err), "duplicate function 'dupFunction'")
+
+	env.client:on("dupClient", function() end)
+	ok, err = pcall(env.client.on, env.client, "dupClient", function() end)
+	assertTrue(not ok)
+	assertMatch(tostring(err), "duplicate event 'dupClient'")
+
+	env.client:fire("dupEvent")
+	assertEqual(eventCalls, 1, "the original handler must survive a duplicate error")
+	assertNil(kicked(env))
+end)
+
+test("duplicate registrations can replace", function()
+	local env = Mock.setup()
+	local firstCalls = 0
+	local secondCalls = 0
+	local first = env.server:on("replaceMe", function()
+		firstCalls += 1
+	end)
+	env.server:on("replaceMe", function()
+		secondCalls += 1
+	end, { replace = true })
+
+	env.client:fire("replaceMe")
+	assertEqual(firstCalls, 0)
+	assertEqual(secondCalls, 1)
+
+	first.Disconnect()
+	env.client:fire("replaceMe")
+	assertEqual(firstCalls, 0, "an old connection must not remove a newer handler")
+	assertEqual(secondCalls, 2)
+
+	local callCalls = 0
+	env.server:onCall("replaceCall", function()
+		return "old"
+	end)
+	env.server:onCall("replaceCall", function()
+		callCalls += 1
+		return "new"
+	end, { replace = true })
+	assertEqual(env.client:invoke("replaceCall"), "new")
+	assertEqual(callCalls, 1)
+
+	local clientMessages = {}
+	local oldClient = env.client:on("clientReplace", function()
+		clientMessages[#clientMessages + 1] = "old"
+	end)
+	env.client:on("clientReplace", function()
+		clientMessages[#clientMessages + 1] = "new"
+	end, { replace = true })
+	env.server:fireClient(env.player, "clientReplace")
+	oldClient.Disconnect()
+	env.server:fireClient(env.player, "clientReplace")
+	assertEqual(#clientMessages, 2)
+	assertEqual(clientMessages[1], "new")
+	assertEqual(clientMessages[2], "new", "an old client connection must not remove a newer handler")
+end)
+
+test("connections disconnect only their own registration", function()
+	local env = Mock.setup()
+	local calls = 0
+	local connection = env.server:on("disconnectMe", function()
+		calls += 1
+	end)
+	env.client:fire("disconnectMe")
+	assertEqual(calls, 1)
+
+	connection.Disconnect()
+	env.client:fire("disconnectMe")
+	assertEqual(calls, 1)
+	assertNil(kicked(env))
+
+	local clientCalls = 0
+	local clientConnection = env.client:on("clientDisconnect", function()
+		clientCalls += 1
+	end)
+	env.server:fireClient(env.player, "clientDisconnect")
+	assertEqual(clientCalls, 1)
+
+	clientConnection.Disconnect()
+	env.server:fireClient(env.player, "clientDisconnect")
+	assertEqual(clientCalls, 1)
+end)
+
+test("handler errors are contained and counted", function()
+	local env = Mock.setup()
+	local attempts = 0
+	env.server:onCall("boom", function()
+		attempts += 1
+		if attempts == 1 then
+			error("handler boom")
+		end
+		return "ok"
+	end)
+
+	assertNil(env.client:invoke("boom"))
+	assertEqual(lastViolation().action, "boom")
+	assertMatch(violationReason(), "handler error")
+	assertMatch(violationReason(), "handler boom")
+	assertNil(kicked(env))
+
+	assertEqual(env.client:invoke("boom"), "ok")
+	local stats = env.flux.stats()
+	assertEqual(stats["function"].boom.calls, 2)
+	assertEqual(stats["function"].boom.errors, 1)
+	assertEqual(stats["function"].boom.rejected, 0)
+end)
+
+test("event handler errors do not break later calls", function()
+	local env = Mock.setup()
+	env.server:on("eventBoom", function()
+		error("event boom")
+	end)
+
+	env.client:fire("eventBoom")
+	env.client:fire("eventBoom")
+	assertNil(kicked(env))
+	assertMatch(violationReason(), "handler error")
+
+	local stats = env.flux.stats()
+	assertEqual(stats.event.eventBoom.calls, 2)
+	assertEqual(stats.event.eventBoom.errors, 2)
+end)
+
+test("stats count calls, rejections, and rate limits", function()
+	local env = Mock.setup()
+	local calls = 0
+	env.server:on("limited", function()
+		calls += 1
+	end, { rate = { capacity = 1, window = 1 } })
+
+	env.client:fire("limited")
+	assertEqual(calls, 1)
+	env.client:fire("limited")
+	assertEqual(calls, 1)
+	assertNil(kicked(env))
+
+	local stats = env.flux.stats()
+	assertEqual(stats.event.limited.calls, 1)
+	assertEqual(stats.event.limited.rateLimited, 1)
+	assertEqual(stats.event.limited.rejected, 0)
+
+	env.server:on("oversized", function() end)
+	local strings = {}
+	for index = 1, 5 do
+		strings[index] = string.rep("x", 4096)
+	end
+	env.client:fire("oversized", table.unpack(strings, 1, 5))
+	assertMatch(kicked(env), "payload too large")
+	assertEqual(env.flux.stats().event.oversized.rejected, 1)
+end)
+
+test("stats are channel-aware, copied, and resettable", function()
+	local env = Mock.setup()
+	env.server:on("sameName", function() end)
+	env.server:onCall("sameName", function()
+		return 1
+	end)
+
+	assertEqual(env.client:invoke("sameName"), 1)
+	env.client:fire("sameName")
+
+	local stats = env.flux.stats()
+	assertTrue(type(env.flux.stats) == "table")
+	assertEqual(type(env.flux.stats.reset), "function")
+	assertEqual(stats.event.sameName.calls, 1)
+	assertEqual(stats["function"].sameName.calls, 1)
+	assertNil(env.clientFlux.stats, "stats are server only")
+
+	stats.event.sameName.calls = 99
+	assertEqual(env.flux.stats().event.sameName.calls, 1, "snapshots must be copies")
+
+	env.flux.stats.reset()
+	local reset = env.flux.stats()
+	assertEqual(reset.event.sameName.calls, 0)
+	assertEqual(reset["function"].sameName.calls, 0)
+
+	assertNil(env.client:invoke("missing"))
+	assertNil(env.flux.stats()["function"].missing, "unknown actions must not create stats")
+end)
+
 test("require loader scans server modules and Shared", function()
 	Mock.reset()
 	local loader = Mock.load("require")
 	assertEqual(loader("CoreHandler").name, "CoreHandler")
 	assertEqual(loader("Util").name, "Util")
 	assertEqual(loader("Deep").name, "Deep")
+	assertEqual(loader("Core.CoreHandler").name, "CoreHandler")
+	assertEqual(loader("Shared.Util").name, "Util")
+	assertEqual(loader("Shared.Nested.Deep").name, "Deep")
 
-	local util, deep = loader("Util", "Deep")
+	local util, deep = loader("Shared.Util", "Shared.Nested.Deep")
 	assertEqual(util.name, "Util")
 	assertEqual(deep.name, "Deep")
 
@@ -803,15 +1012,44 @@ test("require loader scans server modules and Shared", function()
 	assertMatch(tostring(err), "unknown module")
 end)
 
-test("require loader rejects duplicate modules", function()
+test("require loader rejects duplicate module paths", function()
 	Mock.reset()
 	local sharedFolder = Mock.services.ReplicatedStorage:FindFirstChild("Shared")
-	local duplicate = Mock.newInstance("ModuleScript", "Util")
-	duplicate._value = {}
+	local duplicate = newModule("Util", {})
 	duplicate.Parent = sharedFolder
 	local ok, err = pcall(Mock.load, "require")
 	assertTrue(not ok)
-	assertMatch(tostring(err), "duplicate module 'Util'")
+	assertMatch(tostring(err), "duplicate module path 'Shared.Util'")
+end)
+
+test("require loader resolves paths and rejects ambiguous flat names", function()
+	Mock.reset()
+	local sharedFolder = Mock.services.ReplicatedStorage:FindFirstChild("Shared")
+	local nested = sharedFolder:FindFirstChild("Nested")
+	local duplicate = newModule("Util", { name = "NestedUtil" })
+	duplicate.Parent = nested
+	local loader = Mock.load("require")
+
+	assertEqual(loader("Shared.Util").name, "Util")
+	assertEqual(loader("Shared.Nested.Util").name, "NestedUtil")
+
+	local ok, err = pcall(loader, "Util")
+	assertTrue(not ok)
+	assertMatch(tostring(err), "ambiguous module 'Util'")
+	assertMatch(tostring(err), "Shared.Util")
+	assertMatch(tostring(err), "Shared.Nested.Util")
+end)
+
+test("require loader reserves the Shared path prefix", function()
+	Mock.reset()
+	local entry = Mock.services.ServerScriptService:FindFirstChild("Flux/server")
+	local folder = Mock.newFolder("Shared")
+	folder.Parent = entry
+	local module = newModule("Data", {})
+	module.Parent = folder
+	local ok, err = pcall(Mock.load, "require")
+	assertTrue(not ok)
+	assertMatch(tostring(err), "reserved for ReplicatedStorage.Shared")
 end)
 
 test("require loader uses the client script tree", function()
@@ -819,6 +1057,8 @@ test("require loader uses the client script tree", function()
 	Mock.playersService.LocalPlayer = Mock.player
 	local loader = Mock.load("require")
 	assertEqual(loader("CoreHandler").name, "CoreHandler")
+	assertEqual(loader("Core.CoreHandler").name, "CoreHandler")
+	assertEqual(loader("Shared.Nested.Deep").name, "Deep")
 end)
 
 test("asset package keeps ServerStorage on the server", function()

@@ -49,6 +49,7 @@ Flux Next provides these server-side protections:
 - payload caps for argument count, total string bytes, string length, table size, and table depth;
 - per-action token buckets and a global per-player call limit;
 - a violation hook, `Flux.onViolation`, that contains logger errors;
+- handler calls wrapped in `xpcall`; handler errors are reported, do not kick, and return `nil` for function handlers;
 - separate event and function channels, with no server-side `InvokeClient`.
 
 Protocol hygiene, not authorization:
@@ -59,6 +60,8 @@ Protocol hygiene, not authorization:
 - salt rotation every 60 seconds with a 10-second grace period and a rotation epoch.
 
 The checksum does not cover the arguments. The seed and salts are delivered to the client and are not secrets.
+
+`Flux.stats` is server-only observability, not a security control. Its counters can be influenced by traffic, and resetting or reading them does not authorize anything. Handler error logs include the action and `UserId`, but they are not proof that a request was authorized.
 
 These are defense-in-depth. The only real authorization boundary is server code that checks server state.
 
